@@ -1,0 +1,505 @@
+// Prisma schema for Multi-Pool Securitization Platform
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+// Seed script
+generator seed {
+  provider = "tsx prisma/seed.ts"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum UserRole {
+  PLATFORM_ADMIN
+  POOL_MANAGER
+  ORIGINATOR
+  FUND_MANAGER
+  INVESTOR
+}
+
+enum PoolStatus {
+  DRAFT
+  ACTIVE
+  CLOSED
+  LIQUIDATED
+}
+
+enum SecuritizationStatus {
+  DRAFT
+  OPEN
+  FUNDED
+  ACTIVE
+  MATURED
+  CLOSED
+}
+
+enum TrancheType {
+  SENIOR
+  MEZZANINE
+  JUNIOR
+}
+
+enum SubscriptionStatus {
+  PENDING
+  CONFIRMED
+  ACTIVE
+  CANCELLED
+}
+
+enum PaymentStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  REFUNDED
+}
+
+enum PaymentMethod {
+  WIRE
+  ACH
+  CRYPTO
+  CHECK
+}
+
+model User {
+  id             String    @id @default(uuid())
+  email          String    @unique
+  passwordHash   String
+  role           UserRole  @default(INVESTOR)
+  organizationId String?
+  kycStatus      String?   @default("pending")
+  kycProvider    String?
+  kycVerifiedAt  DateTime?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  lastLoginAt    DateTime?
+
+  // Relations
+  pools               Pool[]               @relation("PoolOriginator")
+  subscriptions       Subscription[]
+  payments            Payment[]
+  auditLogs           AuditLog[]
+  notifications       Notification[]
+  claims              Claim[]
+  capitalReturnClaims CapitalReturnClaim[]
+
+  @@index([role])
+  @@index([email])
+  @@map("users")
+}
+
+model Organization {
+  id                 String   @id @default(uuid())
+  name               String
+  type               String
+  registrationNumber String?
+  jurisdiction       String?
+  kycStatus          String?  @default("pending")
+  createdAt          DateTime @default(now())
+
+  @@map("organizations")
+}
+
+model Pool {
+  id                   String     @id @default(uuid())
+  name                 String
+  description          String?
+  originatorId         String
+  originatorAddress    String?
+  status               PoolStatus @default(DRAFT)
+  totalPrincipal       Decimal    @default(0) @db.Decimal(20, 2)
+  numLoans             Int        @default(0)
+  avgLoanSize          Decimal?   @db.Decimal(20, 2)
+  weightedAvgRate      Int? // Basis points
+  collateralType       String?
+  totalCollateralValue Decimal?   @db.Decimal(20, 2)
+  avgLtv               Decimal?   @db.Decimal(10, 4)
+  tags                 String[]
+  metadata             Json?
+  marketplaceVisible   Boolean    @default(false)
+  createdAt            DateTime   @default(now())
+  updatedAt            DateTime   @updatedAt
+
+  // Relations
+  originator      User             @relation("PoolOriginator", fields: [originatorId], references: [id])
+  loans           Loan[]
+  securitizations Securitization[]
+  whitelists      Whitelist[]
+  remittances     Remittance[]
+
+  @@index([originatorId, status, marketplaceVisible])
+  @@index([status])
+  @@map("loan_pools")
+}
+
+model Loan {
+  id             String   @id @default(uuid())
+  poolId         String
+  principal      Decimal  @db.Decimal(20, 2)
+  rateBps        Int // Interest rate in basis points
+  collateralSats BigInt?
+  ltvBps         Int? // Loan-to-value in basis points
+  status         String   @default("current")
+  createdAt      DateTime @default(now())
+
+  // Relations
+  pool Pool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+
+  @@index([poolId, status])
+  @@map("loans")
+}
+
+model Securitization {
+  id                 String               @id @default(uuid())
+  poolId             String
+  name               String
+  description        String?
+  status             SecuritizationStatus @default(DRAFT)
+  seniorCapital      Decimal              @db.Decimal(20, 2)
+  mezzanineCapital   Decimal              @db.Decimal(20, 2)
+  juniorCapital      Decimal              @db.Decimal(20, 2)
+  seniorCouponBps    Int
+  mezzanineCouponBps Int
+  reserveTopupPct    Decimal              @db.Decimal(10, 4)
+  reserveCapPct      Decimal              @db.Decimal(10, 4)
+  seniorFunded       Decimal              @default(0) @db.Decimal(20, 2)
+  mezzanineFunded    Decimal              @default(0) @db.Decimal(20, 2)
+  juniorFunded       Decimal              @default(0) @db.Decimal(20, 2)
+  isFullyFunded      Boolean              @default(false)
+  marketplaceVisible Boolean              @default(false)
+  openDate           DateTime?
+  closeDate          DateTime?
+  maturityDate       DateTime?
+  createdAt          DateTime             @default(now())
+  updatedAt          DateTime             @updatedAt
+
+  // Relations
+  pool                Pool                    @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  tranches            Tranche[]
+  subscriptions       Subscription[]
+  settings            SecuritizationSettings?
+  remittances         Remittance[]
+  reserve             Reserve?
+  epochDistributions  EpochDistribution[]
+  platformFeeSettings PlatformFeeSettings?
+  capitalReturn       CapitalReturn?
+
+  @@index([poolId, status, marketplaceVisible])
+  @@index([status])
+  @@map("securitizations")
+}
+
+model Tranche {
+  id               String      @id @default(uuid())
+  securitizationId String
+  type             TrancheType
+  capital          Decimal     @db.Decimal(20, 2)
+  couponBps        Int
+  targetYield      Decimal?    @db.Decimal(10, 4)
+  funded           Decimal     @default(0) @db.Decimal(20, 2)
+  isFullyFunded    Boolean     @default(false)
+  minSubscription  Decimal?    @db.Decimal(20, 2)
+  maxSubscription  Decimal?    @db.Decimal(20, 2)
+  tokenSymbol      String?
+  tokenName        String?
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
+
+  // Relations
+  securitization      Securitization       @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+  subscriptions       Subscription[]
+  claims              Claim[]
+  capitalReturnClaims CapitalReturnClaim[]
+
+  @@unique([securitizationId, type])
+  @@index([securitizationId, type])
+  @@map("tranches")
+}
+
+model Subscription {
+  id               String             @id @default(uuid())
+  securitizationId String
+  trancheId        String
+  userId           String
+  address          String
+  amount           Decimal            @db.Decimal(20, 2)
+  status           SubscriptionStatus @default(PENDING)
+  subscriptionType String             @default("offchain")
+  txHash           String?
+  blockNumber      BigInt?
+  chainId          Int?
+  tokenBalance     Decimal            @default(0) @db.Decimal(20, 2)
+  claimedAmount    Decimal            @default(0) @db.Decimal(20, 2)
+  subscriptionDate DateTime           @default(now())
+  createdAt        DateTime           @default(now())
+  updatedAt        DateTime           @updatedAt
+
+  // Relations
+  user           User           @relation(fields: [userId], references: [id])
+  securitization Securitization @relation(fields: [securitizationId], references: [id])
+  tranche        Tranche        @relation(fields: [trancheId], references: [id])
+  payments       Payment[]
+
+  @@unique([securitizationId, trancheId, address])
+  @@index([securitizationId, trancheId, address])
+  @@index([userId])
+  @@map("subscribers")
+}
+
+model Payment {
+  id             String        @id @default(uuid())
+  subscriptionId String
+  userId         String
+  amount         Decimal       @db.Decimal(20, 2)
+  currency       String        @default("USDC")
+  method         PaymentMethod
+  status         PaymentStatus @default(PENDING)
+  paymentDetails Json?
+  receivedAt     DateTime?
+  confirmedAt    DateTime?
+  failureReason  String?
+  createdAt      DateTime      @default(now())
+  updatedAt      DateTime      @updatedAt
+
+  // Relations
+  subscription Subscription @relation(fields: [subscriptionId], references: [id])
+  user         User         @relation(fields: [userId], references: [id])
+
+  @@index([subscriptionId])
+  @@index([userId])
+  @@index([status])
+  @@map("payments")
+}
+
+model Notification {
+  id        String    @id @default(uuid())
+  userId    String
+  type      String
+  priority  String    @default("medium")
+  title     String
+  message   String?
+  actionUrl String?
+  read      Boolean   @default(false)
+  createdAt DateTime  @default(now())
+  readAt    DateTime?
+
+  // Relations
+  user User @relation(fields: [userId], references: [id])
+
+  @@index([userId, read, createdAt])
+  @@map("notifications")
+}
+
+model AuditLog {
+  id           String   @id @default(uuid())
+  userId       String?
+  action       String
+  resourceType String?
+  resourceId   String?
+  details      Json?
+  ipAddress    String?
+  userAgent    String?
+  createdAt    DateTime @default(now())
+
+  // Relations
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([userId, createdAt])
+  @@index([resourceType, resourceId])
+  @@map("audit_logs")
+}
+
+model SecuritizationSettings {
+  id               String   @id @default(uuid())
+  securitizationId String   @unique
+  settings         Json
+  createdAt        DateTime @default(now())
+  updatedAt        DateTime @updatedAt
+
+  // Relations
+  securitization Securitization @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+
+  @@map("securitization_settings")
+}
+
+// Whitelist for pool subscriptions
+model Whitelist {
+  id        String   @id @default(uuid())
+  poolId    String
+  address   String
+  addedBy   String? // userId who added
+  createdAt DateTime @default(now())
+
+  // Relations
+  pool Pool @relation(fields: [poolId], references: [id], onDelete: Cascade)
+
+  @@unique([poolId, address])
+  @@index([poolId])
+  @@index([address])
+  @@map("whitelists")
+}
+
+// Remittance tracking (interest collections per pool)
+model Remittance {
+  id               String   @id @default(uuid())
+  poolId           String
+  securitizationId String
+  amount           Decimal  @db.Decimal(20, 2)
+  period           String? // e.g., "2024-01" for monthly period
+  recordedBy       String? // userId
+  notes            String?
+  createdAt        DateTime @default(now())
+
+  // Relations
+  pool           Pool           @relation(fields: [poolId], references: [id], onDelete: Cascade)
+  securitization Securitization @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+
+  @@index([poolId, securitizationId])
+  @@index([period])
+  @@map("remittances")
+}
+
+// Reserve balance per securitization
+model Reserve {
+  id               String    @id @default(uuid())
+  securitizationId String    @unique
+  balance          Decimal   @default(0) @db.Decimal(20, 2)
+  totalTopups      Decimal   @default(0) @db.Decimal(20, 2)
+  totalDrawdowns   Decimal   @default(0) @db.Decimal(20, 2)
+  lastTopupAt      DateTime?
+  lastDrawdownAt   DateTime?
+  updatedAt        DateTime  @updatedAt
+
+  // Relations
+  securitization Securitization @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+
+  @@map("reserves")
+}
+
+// Epoch distributions (monthly distribution periods)
+model EpochDistribution {
+  id                   String   @id @default(uuid())
+  securitizationId     String
+  epochId              Int // Sequential epoch number (1, 2, 3, ...)
+  period               String // e.g., "2024-01"
+  remittanceAmount     Decimal  @db.Decimal(20, 2)
+  platformFees         Decimal  @default(0) @db.Decimal(20, 2)
+  reserveTopup         Decimal  @default(0) @db.Decimal(20, 2)
+  seniorClaimable      Decimal  @default(0) @db.Decimal(20, 2)
+  mezzanineClaimable   Decimal  @default(0) @db.Decimal(20, 2)
+  juniorClaimable      Decimal  @default(0) @db.Decimal(20, 2)
+  seniorTotalSupply    Decimal  @default(0) @db.Decimal(20, 2)
+  mezzanineTotalSupply Decimal  @default(0) @db.Decimal(20, 2)
+  juniorTotalSupply    Decimal  @default(0) @db.Decimal(20, 2)
+  distributedAt        DateTime @default(now())
+  createdAt            DateTime @default(now())
+
+  // Relations
+  securitization Securitization @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+  claims         Claim[]
+
+  @@unique([securitizationId, epochId])
+  @@index([securitizationId, epochId])
+  @@index([period])
+  @@map("epoch_distributions")
+}
+
+// Claims tracking per epoch/address/tranche
+model Claim {
+  id                  String    @id @default(uuid())
+  epochDistributionId String
+  securitizationId    String
+  trancheId           String
+  address             String
+  userId              String?
+  claimableAmount     Decimal   @db.Decimal(20, 2)
+  claimedAmount       Decimal   @default(0) @db.Decimal(20, 2)
+  tokenBalance        Decimal   @db.Decimal(20, 2) // Balance at time of distribution
+  claimedAt           DateTime?
+  createdAt           DateTime  @default(now())
+  updatedAt           DateTime  @updatedAt
+
+  // Relations
+  epochDistribution EpochDistribution @relation(fields: [epochDistributionId], references: [id], onDelete: Cascade)
+  tranche           Tranche           @relation(fields: [trancheId], references: [id])
+  user              User?             @relation(fields: [userId], references: [id])
+
+  @@unique([epochDistributionId, trancheId, address])
+  @@index([securitizationId, epochDistributionId])
+  @@index([address])
+  @@index([userId])
+  @@map("claims")
+}
+
+// Platform fee settings (global or per-securitization)
+model PlatformFeeSettings {
+  id                 String   @id @default(uuid())
+  securitizationId   String? // null = global settings
+  servicingFeeBps    Decimal  @default(50) @db.Decimal(10, 4) // 0.5% = 50 bps
+  trusteeFeeBps      Decimal  @default(25) @db.Decimal(10, 4) // 0.25% = 25 bps
+  adminFeeBps        Decimal  @default(25) @db.Decimal(10, 4) // 0.25% = 25 bps
+  platformTechFeeBps Decimal  @default(10) @db.Decimal(10, 4) // 0.1% = 10 bps
+  totalFeeBps        Decimal  @db.Decimal(10, 4) // Sum of all fees
+  isActive           Boolean  @default(true)
+  createdAt          DateTime @default(now())
+  updatedAt          DateTime @updatedAt
+
+  // Relations
+  securitization Securitization? @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+
+  @@unique([securitizationId])
+  @@index([isActive])
+  @@map("platform_fee_settings")
+}
+
+// Capital return tracking
+model CapitalReturn {
+  id               String    @id @default(uuid())
+  securitizationId String
+  seniorReturn     Decimal   @default(0) @db.Decimal(20, 2)
+  mezzanineReturn  Decimal   @default(0) @db.Decimal(20, 2)
+  juniorReturn     Decimal   @default(0) @db.Decimal(20, 2)
+  totalPrincipal   Decimal   @db.Decimal(20, 2)
+  returnedAt       DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  // Relations
+  securitization      Securitization       @relation(fields: [securitizationId], references: [id], onDelete: Cascade)
+  capitalReturnClaims CapitalReturnClaim[]
+
+  @@unique([securitizationId])
+  @@map("capital_returns")
+}
+
+// Capital return claims
+model CapitalReturnClaim {
+  id               String    @id @default(uuid())
+  capitalReturnId  String
+  securitizationId String
+  trancheId        String
+  address          String
+  userId           String?
+  claimableAmount  Decimal   @db.Decimal(20, 2)
+  claimedAmount    Decimal   @default(0) @db.Decimal(20, 2)
+  tokenBalance     Decimal   @db.Decimal(20, 2)
+  claimedAt        DateTime?
+  createdAt        DateTime  @default(now())
+  updatedAt        DateTime  @updatedAt
+
+  // Relations
+  capitalReturn CapitalReturn @relation(fields: [capitalReturnId], references: [id], onDelete: Cascade)
+  tranche       Tranche       @relation(fields: [trancheId], references: [id])
+  user          User?         @relation(fields: [userId], references: [id])
+
+  @@unique([capitalReturnId, trancheId, address])
+  @@index([securitizationId])
+  @@index([address])
+  @@index([userId])
+  @@map("capital_return_claims")
+}
